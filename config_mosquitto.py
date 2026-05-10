@@ -1,77 +1,212 @@
 import os
+import socket
+import shutil
 import subprocess
 
-# Diretório base onde todos os arquivos serão criados
-BASE_DIR = os.path.expanduser("~/mqtt_secure")
+# ===========================================================================
+# Caminhos
+# ===========================================================================
+# Diretório de trabalho do usuário: aqui ficam os artefatos gerados
+# (CA, certificados, passwd, mosquitto.conf e bundles por cliente). Isso
+# facilita inspeção/versionamento e também permite distribuir os bundles
+# para os clientes (ESP32, monitor, bridges, etc.) sem mexer em /etc.
+WORK_DIR = os.path.expanduser("~/mqtt_secure")
+WORK_CERTS_DIR = os.path.join(WORK_DIR, "certs")
+WORK_PASSWD = os.path.join(WORK_DIR, "passwd")
+WORK_CONF = os.path.join(WORK_DIR, "mosquitto.conf")
+WORK_CLIENTS_DIR = os.path.join(WORK_DIR, "clients")
 
-# Pasta para armazenar certificados TLS
-CERTS_DIR = os.path.join(BASE_DIR, "certs")
+# Caminhos do sistema realmente usados pelo broker mosquitto.
+# O mosquitto.conf padrão do Debian/Ubuntu já faz `include_dir
+# /etc/mosquitto/conf.d`, então basta deixar nosso arquivo lá que ele é
+# carregado automaticamente no próximo restart.
+SYSTEM_DIR = "/etc/mosquitto"
+SYSTEM_BASE = os.path.join(SYSTEM_DIR, "mqtt_secure")
+SYSTEM_CERTS_DIR = os.path.join(SYSTEM_BASE, "certs")
+SYSTEM_PASSWD = os.path.join(SYSTEM_BASE, "passwd")
+SYSTEM_CONF = os.path.join(SYSTEM_DIR, "conf.d", "mqtt_secure.conf")
+SYSTEM_LOG = "/var/log/mosquitto/mqtt_secure.log"
 
-# Arquivo que armazenará usuparios e senha
-PASSWD_FILE = os.path.join(BASE_DIR, "passwd")
+# ===========================================================================
+# Lista de clientes que vão se conectar ao broker.
+# - cn:       Common Name do certificado (e também identidade no MQTT)
+# - password: senha usada no password_file do mosquitto
+# Para que o broker confirme as credenciais, cada cliente recebe seu próprio
+# certificado assinado pela CA (mTLS) + um par usuário/senha.
+# ===========================================================================
+CLIENTS = [
+    {"cn": "esp32",       "password": "1234"},   # ESP32 (rain_sensor)
+    {"cn": "local_db",    "password": "1234"},   # bridge para banco local
+    {"cn": "firebase_db", "password": "1234"},   # bridge para Firebase
+    {"cn": "monitor",     "password": "1234"},   # monitor em tempo real
+]
 
-# Cria a pasta de certificados (se não existir)
-os.makedirs(CERTS_DIR, exist_ok=True)
 
-# Função auxiliar para executar comandos do sistema
-def run(command):
-    subprocess.run(command, shell=True, check=True)
+# ===========================================================================
+# Helpers
+# ===========================================================================
+def run(command: str, *, sudo: bool = False, check: bool = True) -> subprocess.CompletedProcess:
+    """Executa um comando do sistema, opcionalmente como root."""
+    if sudo:
+        command = f"sudo {command}"
+    return subprocess.run(command, shell=True, check=check)
 
-# ==================== TLS  ====================
 
-# Gerar chave privada da Autoridade Certificadora (CA)
-run(f"openssl genrsa -out {CERTS_DIR}/ca.key 2048")
+def issue_client_cert(cn: str) -> None:
+    """Emite um par chave/certificado de cliente assinado pela CA local."""
+    run(f"openssl genrsa -out {WORK_CERTS_DIR}/{cn}.key 2048")
+    run(
+        f"openssl req -new -key {WORK_CERTS_DIR}/{cn}.key "
+        f"-out {WORK_CERTS_DIR}/{cn}.csr -subj '/CN={cn}'"
+    )
+    run(
+        f"openssl x509 -req -in {WORK_CERTS_DIR}/{cn}.csr "
+        f"-CA {WORK_CERTS_DIR}/ca.crt -CAkey {WORK_CERTS_DIR}/ca.key -CAcreateserial "
+        f"-out {WORK_CERTS_DIR}/{cn}.crt -days 365 -sha256"
+    )
 
-# Gerar certificado da CA (autoassinado)
-run(f"openssl req -x509 -new -nodes -key {CERTS_DIR}/ca.key -sha256 -days 365 \
--out {CERTS_DIR}/ca.crt -subj '/CN=MQTT-CA'")
 
-# Gerar chave privada do servidor (Mosquitto)
-run(f"openssl genrsa -out {CERTS_DIR}/server.key 2048")
+def restart_mosquitto() -> None:
+    """Reinicia o broker tentando sysv (`service`) e depois systemd."""
+    print("Reiniciando serviço Mosquitto...")
+    for cmd in ("service mosquitto restart", "systemctl restart mosquitto"):
+        try:
+            run(cmd, sudo=True)
+            return
+        except subprocess.CalledProcessError:
+            continue
+    print(
+        "Não foi possível reiniciar o mosquitto automaticamente. "
+        "Reinicie manualmente (ex.: `sudo service mosquitto restart`)."
+    )
 
-# Cria requisição de certificado (CRS)
-run(f"openssl req -new -key {CERTS_DIR}/server.key -out {CERTS_DIR}/server.csr \
--subj '/CN=localhost'")
 
-# Assina o certificado do servidor com a CA
-run(f"openssl x509 -req -in {CERTS_DIR}/server.csr \
--CA {CERTS_DIR}/ca.crt -CAkey {CERTS_DIR}/ca.key -CAcreateserial \
--out {CERTS_DIR}/server.crt -days 365 -sha256")
+def get_local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(('8.8.8.8', 1))
+        ip = s.getsockname()[0]
+    except Exception:
+        ip = '127.0.0.1'
+    finally:
+        s.close()
+    return ip
 
-print("Criando usuario MQTT...")
 
-# Cria usuário e senha (arquivo criptografado)
-run(f"mosquitto_passwd -b -c {PASSWD_FILE} esp32 1234")
+# ===========================================================================
+# 1) Gerar artefatos no diretório de trabalho do usuário
+# ===========================================================================
+os.makedirs(WORK_CERTS_DIR, exist_ok=True)
 
-# Caminho do arquivo de configuração
-config_path = os.path.join(BASE_DIR, "mosquitto.conf")
+# ---------- TLS: CA + servidor ----------
+run(f"openssl genrsa -out {WORK_CERTS_DIR}/ca.key 2048")
+run(
+    f"openssl req -x509 -new -nodes -key {WORK_CERTS_DIR}/ca.key -sha256 -days 365 "
+    f"-out {WORK_CERTS_DIR}/ca.crt -subj '/CN=MQTT-CA'"
+)
+run(f"openssl genrsa -out {WORK_CERTS_DIR}/server.key 2048")
+run(
+    f"openssl req -new -key {WORK_CERTS_DIR}/server.key "
+    f"-out {WORK_CERTS_DIR}/server.csr -subj '/CN={get_local_ip()}'"
+)
+run(
+    f"openssl x509 -req -in {WORK_CERTS_DIR}/server.csr "
+    f"-CA {WORK_CERTS_DIR}/ca.crt -CAkey {WORK_CERTS_DIR}/ca.key -CAcreateserial "
+    f"-out {WORK_CERTS_DIR}/server.crt -days 365 -sha256"
+)
 
-# Conteúdo do arquivo de configuração
-config_content = f"""
+# ---------- Certificados dos clientes (mTLS) ----------
+print("Gerando certificados de cliente...")
+for client in CLIENTS:
+    print(f"  - {client['cn']}")
+    issue_client_cert(client["cn"])
+
+# ---------- Usuários / senhas ----------
+print("Criando usuarios MQTT...")
+if os.path.exists(WORK_PASSWD):
+    os.remove(WORK_PASSWD)
+for index, client in enumerate(CLIENTS):
+    create_flag = "-c " if index == 0 else ""
+    run(
+        f"mosquitto_passwd -b {create_flag}{WORK_PASSWD} "
+        f"{client['cn']} {client['password']}"
+    )
+
+# ---------- Arquivo de configuração do broker ----------
+# Os caminhos apontam para os destinos de SISTEMA, pois é de lá que o
+# mosquitto irá ler depois do restart.
+config_content = f"""# Gerado automaticamente por config_mosquitto.py
 listener 8883
 
 # TLS
-cafile {CERTS_DIR}/ca.crt
-certfile {CERTS_DIR}/server.crt
-keyfile {CERTS_DIR}/server.key
+cafile {SYSTEM_CERTS_DIR}/ca.crt
+certfile {SYSTEM_CERTS_DIR}/server.crt
+keyfile {SYSTEM_CERTS_DIR}/server.key
+
+# mTLS: descomente para exigir certificado do cliente assinado pela CA acima
+require_certificate true
+use_identity_as_username true
 
 # Autenticação
 allow_anonymous false
-password_file {PASSWD_FILE}
+password_file {SYSTEM_PASSWD}
 
 # Logs (somente erros)
-log_dest file {BASE_DIR}/mosquitto.log
-log_type error
+# log_dest file {SYSTEM_LOG}
+# log_type error
 """
 
-# Cria o arquivo de configuração
-with open(config_path, "w") as f:
+with open(WORK_CONF, "w") as f:
     f.write(config_content)
+print(f"Configuração gerada em {WORK_CONF}")
 
-print(f"Configuração criada em {config_path}")
+# ---------- Bundles por cliente (CA + cert + key) ----------
+os.makedirs(WORK_CLIENTS_DIR, exist_ok=True)
+ca_cert_src = os.path.join(WORK_CERTS_DIR, "ca.crt")
+for client in CLIENTS:
+    cn = client["cn"]
+    client_dir = os.path.join(WORK_CLIENTS_DIR, cn)
+    os.makedirs(client_dir, exist_ok=True)
+    shutil.copyfile(ca_cert_src, os.path.join(client_dir, "ca.crt"))
+    for ext in ("crt", "key"):
+        shutil.copyfile(
+            os.path.join(WORK_CERTS_DIR, f"{cn}.{ext}"),
+            os.path.join(client_dir, f"{cn}.{ext}"),
+        )
 
-# Reinicia o serviço Mosquitto
-print("Reiniciando serviço Mosquitto...")
-run("sudo systemctl restart mosquitto")
+# ===========================================================================
+# 2) Instalar artefatos onde o mosquitto efetivamente lê
+# ===========================================================================
+# Precisamos de sudo a partir daqui: copiamos só o que o broker precisa
+# (CA, cert/chave do servidor, passwd e a conf), com permissões corretas
+# para que o usuário `mosquitto` consiga ler. As chaves dos clientes ficam
+# apenas em $WORK_DIR/clients/<cn>/ para distribuição.
+print(f"Instalando arquivos do broker em {SYSTEM_BASE} ...")
+run(f"mkdir -p {SYSTEM_CERTS_DIR}", sudo=True)
+run(f"mkdir -p {os.path.dirname(SYSTEM_CONF)}", sudo=True)
+
+run(f"cp {WORK_CERTS_DIR}/ca.crt {SYSTEM_CERTS_DIR}/ca.crt", sudo=True)
+run(f"cp {WORK_CERTS_DIR}/server.crt {SYSTEM_CERTS_DIR}/server.crt", sudo=True)
+run(f"cp {WORK_CERTS_DIR}/server.key {SYSTEM_CERTS_DIR}/server.key", sudo=True)
+run(f"cp {WORK_PASSWD} {SYSTEM_PASSWD}", sudo=True)
+run(f"cp {WORK_CONF} {SYSTEM_CONF}", sudo=True)
+
+# Permissões: dono = mosquitto, somente leitura para o grupo onde for seguro,
+# e nada para outros usuários nas chaves/passwd.
+run(f"chown -R mosquitto:mosquitto {SYSTEM_BASE}", sudo=True)
+run(f"chmod 750 {SYSTEM_BASE} {SYSTEM_CERTS_DIR}", sudo=True)
+run(f"chmod 640 {SYSTEM_CERTS_DIR}/server.key {SYSTEM_PASSWD}", sudo=True)
+run(f"chmod 644 {SYSTEM_CERTS_DIR}/ca.crt {SYSTEM_CERTS_DIR}/server.crt", sudo=True)
+run(f"chown root:root {SYSTEM_CONF}", sudo=True)
+run(f"chmod 644 {SYSTEM_CONF}", sudo=True)
+
+print(f"Configuração instalada em {SYSTEM_CONF}")
+print(f"Material do broker em {SYSTEM_BASE}")
+
+# ===========================================================================
+# 3) Reiniciar o broker
+# ===========================================================================
+restart_mosquitto()
 
 print("Configuração concluída!")
+print(f"Bundles por cliente em {WORK_CLIENTS_DIR}/<cn>/  (ca.crt + <cn>.crt + <cn>.key)")
