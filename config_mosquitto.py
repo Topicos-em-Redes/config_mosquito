@@ -104,15 +104,43 @@ run(
     f"openssl req -x509 -new -nodes -key {WORK_CERTS_DIR}/ca.key -sha256 -days 365 "
     f"-out {WORK_CERTS_DIR}/ca.crt -subj '/CN=MQTT-CA'"
 )
+
+# Cert do servidor COM Subject Alternative Name (SAN).
+# Sem SAN, clientes modernos (paho/Python ssl, ESP32, etc.) recusam validar
+# o IP do broker mesmo quando ele aparece no CN -> exigem IP/DNS dentro do
+# SAN, conforme RFC 6125. Geramos um pequeno arquivo de configuração para
+# o openssl com a lista de nomes/IPs aceitáveis para este broker.
+server_ip = get_local_ip()
+server_san_entries = [
+    f"IP:{server_ip}",
+    "IP:127.0.0.1",
+    "DNS:localhost",
+    "DNS:mosquitto",
+]
+server_san_conf = (
+    "[req]\n"
+    "distinguished_name = dn\n"
+    "req_extensions = v3_req\n"
+    "prompt = no\n"
+    "[dn]\n"
+    f"CN = {server_ip}\n"
+    "[v3_req]\n"
+    f"subjectAltName = {','.join(server_san_entries)}\n"
+)
+server_san_path = os.path.join(WORK_CERTS_DIR, "server_san.cnf")
+with open(server_san_path, "w") as f:
+    f.write(server_san_conf)
+
 run(f"openssl genrsa -out {WORK_CERTS_DIR}/server.key 2048")
 run(
     f"openssl req -new -key {WORK_CERTS_DIR}/server.key "
-    f"-out {WORK_CERTS_DIR}/server.csr -subj '/CN={get_local_ip()}'"
+    f"-out {WORK_CERTS_DIR}/server.csr -config {server_san_path}"
 )
 run(
     f"openssl x509 -req -in {WORK_CERTS_DIR}/server.csr "
     f"-CA {WORK_CERTS_DIR}/ca.crt -CAkey {WORK_CERTS_DIR}/ca.key -CAcreateserial "
-    f"-out {WORK_CERTS_DIR}/server.crt -days 365 -sha256"
+    f"-out {WORK_CERTS_DIR}/server.crt -days 365 -sha256 "
+    f"-extensions v3_req -extfile {server_san_path}"
 )
 
 # ---------- Certificados dos clientes (mTLS) ----------
@@ -143,9 +171,8 @@ cafile {SYSTEM_CERTS_DIR}/ca.crt
 certfile {SYSTEM_CERTS_DIR}/server.crt
 keyfile {SYSTEM_CERTS_DIR}/server.key
 
-# mTLS: descomente para exigir certificado do cliente assinado pela CA acima
+# mTLS: exige certificado do cliente assinado pela CA acima.
 require_certificate true
-use_identity_as_username true
 
 # Autenticação
 allow_anonymous false
